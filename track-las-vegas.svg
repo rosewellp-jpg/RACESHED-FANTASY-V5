@@ -1,0 +1,394 @@
+
+const path = location.pathname.split('/').pop() || 'index.html';
+const navMap = {
+  'index.html':'dashboard','leaderboard.html':'leaderboard','schedule.html':'schedule',
+  'picks.html':'picks','results.html':'results','drivers.html':'drivers','tv.html':'tv'
+};
+const active = navMap[path] || 'dashboard';
+
+async function loadLeagueData(){
+  const res = await fetch('./data/league-data.json');
+  if(!res.ok) throw new Error('Unable to load league data');
+  return await res.json();
+}
+function pointsForPosition(pointsTable, position){
+  return Number(pointsTable[String(position)] ?? 0);
+}
+function driverName(drivers, carNumber){
+  return drivers.find(d => Number(d.carNumber) === Number(carNumber))?.name || `Car #${carNumber}`;
+}
+function raceById(data, raceId){
+  return data.races.find(r => Number(r.id) === Number(raceId));
+}
+function completedRaces(data){
+  return data.races.filter(r => r.status === 'completed' && r.countInLeague !== false);
+}
+function upcomingRace(data){
+  const currentId = Number(data.currentRaceId || 0);
+  return raceById(data, currentId) || data.races.filter(r => r.status !== 'completed').sort((a,b)=> new Date(a.date)-new Date(b.date))[0] || null;
+}
+function submittedEntriesForRace(data, raceId){
+  const race = raceById(data, raceId);
+  if(!race) return 0;
+  if(typeof race.participantsCount === 'number' && race.participantsCount > 0) return race.participantsCount;
+  return data.picks.filter(p => Number(p.raceId) === Number(raceId) && Array.isArray(p.cars) && p.cars.some(Boolean)).length;
+}
+function racePot(data, raceId){
+  return submittedEntriesForRace(data, raceId) * Number(data.league.entryFee || 0);
+}
+
+function scorePick(data, pick){
+  const race = raceById(data, pick.raceId);
+  if(!race || !race.results) return { total:0, details:[] };
+  const details = pick.cars.map(car => {
+    const result = race.results.find(r => Number(r.carNumber) === Number(car));
+    const position = result ? Number(result.position) : null;
+    const points = position ? pointsForPosition(data.pointsTable, position) : 0;
+    return { carNumber:car, position, points, driver:driverName(data.drivers, car) };
+  });
+  return { total: details.reduce((a,b)=>a+b.points,0), details };
+}
+function standings(data){
+  const totals = {};
+  const played = {};
+  for(const player of data.league.players){
+    totals[player.name] = 0;
+    played[player.name] = 0;
+  }
+  for(const pick of data.picks){
+    const race = raceById(data, pick.raceId);
+    if(!race || race.status !== 'completed') continue;
+    const scored = scorePick(data, pick);
+    totals[pick.player] = (totals[pick.player] || 0) + scored.total;
+    played[pick.player] = (played[pick.player] || 0) + 1;
+  }
+  return data.league.players.map(p => ({
+    name:p.name, tier:p.tier, active:p.active,
+    total:totals[p.name] || 0, races:played[p.name] || 0,
+    avg:(played[p.name] ? (totals[p.name]/played[p.name]) : 0)
+  })).sort((a,b)=> b.total - a.total || b.avg - a.avg || a.name.localeCompare(b.name))
+    .map((row,i)=> ({...row, rank:i+1}));
+}
+function playerRaceRows(data){
+  return data.picks
+    .filter(p => raceById(data, p.raceId)?.countInLeague !== false)
+    .map(p => {
+      const race = raceById(data, p.raceId);
+      const scored = scorePick(data, p);
+      return { player:p.player, race:race?.name || `Race ${p.raceId}`, date:race?.date || '', raceId:p.raceId, total:scored.total, cars:scored.details };
+    }).sort((a,b)=> a.raceId - b.raceId || b.total - a.total);
+}
+function officialHistoryRows(data){
+  return (data.officialHistory || []).slice().sort((a,b)=> Number(a.raceId) - Number(b.raceId));
+}
+function currentRacePicks(data){
+  const race = upcomingRace(data);
+  const picks = data.picks.filter(p => Number(p.raceId) === Number(race?.id));
+  const activePlayers = data.league.players.filter(p => p.active);
+  return activePlayers.map(player => {
+    const existing = picks.find(p => p.player === player.name);
+    return { player:player.name, cars: existing?.cars || [], tier:player.tier };
+  });
+}
+function driverStats(data){
+  const map = {};
+  for(const d of data.drivers){
+    map[d.carNumber] = { carNumber:d.carNumber, name:d.name, team:d.team, starts:0, wins:0, top5:0, top10:0, points:0, avgFinish:0, finishes:[] };
+  }
+  for(const race of completedRaces(data)){
+    for(const result of race.results || []){
+      const row = map[result.carNumber];
+      if(!row) continue;
+      const pos = Number(result.position);
+      row.starts += 1;
+      row.finishes.push(pos);
+      row.points += pointsForPosition(data.pointsTable, pos);
+      if(pos === 1) row.wins += 1;
+      if(pos <= 5) row.top5 += 1;
+      if(pos <= 10) row.top10 += 1;
+    }
+  }
+  return Object.values(map).map(r => ({...r, avgFinish:r.finishes.length ? (r.finishes.reduce((a,b)=>a+b,0)/r.finishes.length) : 0}))
+    .sort((a,b)=> b.points - a.points || a.avgFinish - b.avgFinish);
+}
+function weeklyWinnings(data, raceId){
+  const targetRaceId = raceId || upcomingRace(data)?.id;
+  return racePot(data, targetRaceId);
+}
+function completedPot(data){
+  return completedRaces(data).reduce((sum, race) => sum + racePot(data, race.id), 0);
+}
+function fmtDate(value){
+  if(!value) return '—';
+  const d = new Date(value + 'T12:00:00');
+  return d.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'});
+}
+function navHtml(){
+  const items = [
+    ['index.html','Dashboard','dashboard'],
+    ['leaderboard.html','Leaderboard','leaderboard'],
+    ['schedule.html','Schedule','schedule'],
+    ['picks.html','Weekly Picks','picks'],
+    ['results.html','Race Results','results'],
+    ['drivers.html','Driver Stats','drivers'],
+    ['tv.html','TV Board','tv']
+  ];
+  return items.map(([href,label,key]) => `<a class="${active===key?'active':''}" href="${href}">${label}</a>`).join('');
+}
+function shell(title, subtitle, body){
+  return `
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="index.html">
+        <div class="brand-mark">RS</div>
+        <div class="brand-copy">RACE-SHED-FANTASY<small>${title}</small></div>
+      </a>
+      <nav class="nav">${navHtml()}</nav>
+    </div>
+  </header>
+  <main class="container">
+    <section class="page-head">
+      <h1>${title}</h1>
+      <p>${subtitle}</p>
+    </section>
+    ${body}
+    <div class="footer">Static edition for easy deployment. Weekly updates happen in <strong>data/league-data.json</strong> — roster, picks, results, ticker, and race center all update across the site.</div>
+  </main>`;
+}
+function renderTrackPanel(data){
+  const rc = data.raceCenter || {};
+  const race = upcomingRace(data);
+  return `
+    <div class="card">
+      <div class="section-title"><h2>Race Center</h2><p>${race?.track || rc.trackName || 'Current race'}</p></div>
+      <div class="grid-2" style="margin:0">
+        <div class="track-map"><img src="${rc.trackMap || 'assets/track-las-vegas.svg'}" alt="Track map"></div>
+        <div>
+          <div class="info-grid">
+            <div class="info-chip"><strong>Race</strong>${rc.raceName || race?.name || '—'}</div>
+            <div class="info-chip"><strong>Date</strong>${fmtDate(rc.date || race?.date)}</div>
+            <div class="info-chip"><strong>Laps</strong>${rc.laps || '—'}</div>
+            <div class="info-chip"><strong>Distance</strong>${rc.distanceMiles || '—'} mi</div>
+            <div class="info-chip"><strong>Track</strong>${rc.trackLengthMiles || '—'} mi ${rc.trackType || ''}</div>
+            <div class="info-chip"><strong>Banking</strong>${rc.banking || '—'}</div>
+            <div class="info-chip"><strong>Top Speed</strong>${rc.topSpeed || '—'}</div>
+            <div class="info-chip"><strong>Forecast</strong>${rc.weatherSummary || '—'} · ${rc.weatherTempF || ''}</div>
+          </div>
+          <ul class="note-list">${(rc.notes || []).map(n => `<li>${n}</li>`).join('')}</ul>
+        </div>
+      </div>
+    </div>`;
+}
+function renderDashboard(data){
+  const board = standings(data);
+  const next = upcomingRace(data);
+  const latest = completedRaces(data).slice().sort((a,b)=> new Date(b.date)-new Date(a.date))[0];
+  const latestRows = latest ? playerRaceRows(data).filter(r => r.raceId === latest.id).sort((a,b)=> b.total-a.total) : [];
+  const currentPicks = currentRacePicks(data);
+  const body = `
+  <section class="hero">
+    <div class="hero-card">
+      <h1>${data.league.name} <span class="highlight">${data.league.season}</span></h1>
+      <p>A broadcast-style fantasy dashboard for the shed. Commissioner updates live in one JSON file, and the TV board now shows current track info, race notes, weather, a ticker, and current-week picks.</p>
+      <div class="pill-row">
+        <div class="pill">${data.league.players.filter(p=>p.active).length} active core players</div>
+        <div class="pill">${completedRaces(data).length} official races tracked</div>
+        <div class="pill">$${weeklyWinnings(data)} current weekly pot</div>
+        <div class="pill">Featured race: ${next?.track || 'TBD'}</div>
+      </div>
+    </div>
+
+  </section>
+  ${data.league.provisionalStandingsNote ? `<section class="card" style="margin-bottom:16px"><div class="section-title"><h2>Commissioner Note</h2><p>What is verified right now</p></div><p>${data.league.provisionalStandingsNote}</p></section>` : ''}
+  <section class="kpis">
+    <div class="card"><h3>Season Leader</h3><div class="metric">${board[0]?.name || '—'}</div><div class="metric-sub">${board[0]?.total || 0} pts</div></div>
+    <div class="card"><h3>Core Roster</h3><div class="metric">${data.league.players.filter(p=>p.tier==='core').length}</div><div class="metric-sub">All permanent players</div></div>
+    <div class="card"><h3>Latest Race</h3><div class="metric">${latest?.track || '—'}</div><div class="metric-sub">${latest?.name || 'No completed race yet'}</div></div>
+    <div class="card"><h3>Current Race</h3><div class="metric">${next?.track || 'TBD'}</div><div class="metric-sub">${next ? `${fmtDate(next.date)} · ${submittedEntriesForRace(data,next.id)} entries` : 'Add next race'}</div></div>
+  </section>
+  <section class="card" style="margin:16px 0"><div class="section-title"><h2>V5 Pack</h2><p>What to upload</p></div><p>This pack includes an Excel workbook for commissioner updates plus a static website zip for GitHub or Vercel. Update the workbook, then mirror changes into <strong>data/league-data.json</strong> for the live board.</p></section>
+<section class="grid">
+    <div class="card">
+      <div class="section-title"><h2>Official Race History</h2><p>Verified winners and weekly pots</p></div>
+      <div class="table-wrap">
+        <table><thead><tr><th>Race</th><th>Date</th><th>Players</th><th>Winner</th><th class="right">Pot</th></tr></thead>
+        <tbody>
+          ${officialHistoryRows(data).map(r => `<tr><td>${r.race}</td><td>${fmtDate(r.date)}</td><td>${(r.players || []).join(', ')}</td><td>${r.winner || '—'}</td><td class="right">$${r.pot || 0}</td></tr>`).join('')}
+        </tbody></table>
+      </div>
+    </div>
+  </section>
+  <section class="grid">
+    <div class="card">
+      <div class="section-title"><h2>Season Standings</h2><p>All scored picks to date</p></div>
+      <div class="table-wrap">
+        <table><thead><tr><th>#</th><th>Player</th><th>Tier</th><th class="right">Total</th><th class="right">Races</th><th class="right">Avg</th></tr></thead><tbody>
+          ${board.map(r=>`<tr><td class="rank">${r.rank}</td><td>${r.name}</td><td><span class="badge ${r.tier==='core'?'core':'guest'}">${r.tier}</span></td><td class="right">${r.total}</td><td class="right">${r.races}</td><td class="right">${r.avg.toFixed(1)}</td></tr>`).join('')}
+        </tbody></table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="section-title"><h2>Latest Race Leaderboard</h2><p>${latest ? latest.name : 'No race yet'}</p></div>
+      <div class="list">
+        ${latestRows.length ? latestRows.map((r,i)=>`<div class="list-item"><div><strong>${i+1}. ${r.player}</strong><div class="muted">${r.cars.map(c=>`#${c.carNumber}`).join(' · ')}</div></div><div><strong>${r.total} pts</strong></div></div>`).join('') : '<div class="muted">Add race results to see weekly race scoring.</div>'}
+      </div>
+    </div>
+  </section>
+  ${renderTrackPanel(data)}
+  <section class="grid">
+    <div class="card">
+      <div class="section-title"><h2>Current Race Picks</h2><p>${next ? next.track : 'Awaiting schedule'}</p></div>
+      <div class="pick-grid">
+        ${currentPicks.map(p=>`<div class="pick-card"><h4>${p.player}</h4><div class="pick-nums">${
+          [0,1,2].map(i => p.cars[i] ? `<div class="pick-num">#${p.cars[i]}</div>` : `<div class="pick-num empty">—</div>`).join('')
+        }</div></div>`).join('')}
+      </div>
+    </div>
+    <div class="card">
+      <div class="section-title"><h2>TV Ticker Feed</h2><p>Live notes</p></div>
+      <div class="list">${(data.liveTicker || []).map(item => `<div class="list-item"><div><strong>ALERT</strong><div class="muted">${item}</div></div></div>`).join('')}</div>
+    </div>
+  </section>`;
+  document.body.innerHTML = shell('Dashboard', 'V5 pack dashboard with official roster, current race center, live ticker, and TV-ready updates.', body);
+}
+function renderLeaderboard(data){
+  const board = standings(data);
+  const body = `
+  <div class="card">
+    <div class="section-title"><h2>Championship Standings</h2><p>Sorted by total points, then scoring average</p></div>
+    <div class="table-wrap">
+      <table><thead><tr><th>Rank</th><th>Player</th><th>Tier</th><th>Status</th><th class="right">Total Points</th><th class="right">Scored Races</th><th class="right">Avg / Race</th></tr></thead><tbody>
+      ${board.map(r=>`<tr><td class="rank">${r.rank}</td><td>${r.name}</td><td><span class="badge ${r.tier==='core'?'core':'guest'}">${r.tier}</span></td><td>${r.active ? 'Active' : 'Bench'}</td><td class="right">${r.total}</td><td class="right">${r.races}</td><td class="right">${r.avg.toFixed(2)}</td></tr>`).join('')}
+      </tbody></table>
+    </div>
+  </div>`;
+  document.body.innerHTML = shell('Leaderboard', data.league.provisionalStandingsNote || 'Season totals for the full Race Shed Fantasy roster.', body);
+}
+function renderSchedule(data){
+  const body = `
+  <div class="card">
+    <div class="section-title"><h2>Race Schedule</h2><p>Featured race and season calendar</p></div>
+    <div class="table-wrap">
+      <table><thead><tr><th>Week</th><th>Date</th><th>Race</th><th>Track</th><th>Status</th><th>Winner Car</th></tr></thead><tbody>
+      ${data.races.sort((a,b)=>a.week-b.week).map(r=>`<tr><td>${r.week}</td><td>${fmtDate(r.date)}</td><td>${r.name}</td><td>${r.track}</td><td><span class="badge ${r.id===Number(data.currentRaceId)?'pending':''}">${r.id===Number(data.currentRaceId)?'featured':r.status}</span></td><td>${r.winnerCar ? '#'+r.winnerCar : '—'}</td></tr>`).join('')}
+      </tbody></table>
+    </div>
+  </div>`;
+  document.body.innerHTML = shell('Race Schedule', 'Full season calendar and race status.', body);
+}
+function renderPicks(data){
+  const rows = playerRaceRows(data);
+  const current = currentRacePicks(data);
+  const currentCard = `
+    <div class="card" style="margin-bottom:16px">
+      <div class="section-title"><h2>Featured Race Picks</h2><p>${upcomingRace(data)?.track || 'Awaiting next race'}</p></div>
+      <div class="pick-grid">${current.map(p=>`<div class="pick-card"><h4>${p.player}</h4><div class="pick-nums">${
+        [0,1,2].map(i => p.cars[i] ? `<div class="pick-num">#${p.cars[i]}</div>` : `<div class="pick-num empty">—</div>`).join('')
+      }</div></div>`).join('')}</div>
+    </div>`;
+  const history = rows.map(row=>`
+    <div class="card" style="margin-bottom:16px">
+      <div class="section-title"><h2>${row.race}</h2><p>${row.player} · ${fmtDate(row.date)} · ${row.total} pts</p></div>
+      <div class="table-wrap"><table><thead><tr><th>Car</th><th>Driver</th><th class="right">Finish</th><th class="right">Points</th></tr></thead><tbody>
+        ${row.cars.map(c=>`<tr><td>#${c.carNumber}</td><td>${c.driver}</td><td class="right">${c.position ?? '—'}</td><td class="right">${c.points}</td></tr>`).join('')}
+      </tbody></table></div>
+    </div>`).join('');
+  document.body.innerHTML = shell('Weekly Picks', 'Featured current race picks plus every submitted three-car lineup with scored details.', currentCard + (history || '<div class="card">No picks loaded yet.</div>'));
+}
+function renderResults(data){
+  const body = completedRaces(data).sort((a,b)=> new Date(b.date)-new Date(a.date)).map(r=>`
+    <div class="card" style="margin-bottom:16px">
+      <div class="section-title"><h2>${r.name}</h2><p>${r.track} · ${fmtDate(r.date)}</p></div>
+      <div class="table-wrap"><table><thead><tr><th>Pos</th><th>Car</th><th>Driver</th><th class="right">Fantasy Pts</th></tr></thead><tbody>
+        ${r.results.sort((a,b)=>a.position-b.position).map(res=>`<tr><td>${res.position}</td><td>#${res.carNumber}</td><td>${driverName(data.drivers,res.carNumber)}</td><td class="right">${pointsForPosition(data.pointsTable,res.position)}</td></tr>`).join('')}
+      </tbody></table></div>
+    </div>`).join('');
+  document.body.innerHTML = shell('Race Results', 'Scored finishing positions from completed race weeks.', body || '<div class="card">No race results loaded yet.</div>');
+}
+function renderDrivers(data){
+  const rows = driverStats(data);
+  const body = `
+  <div class="card">
+    <div class="section-title"><h2>Driver Stats</h2><p>Based on the race results currently loaded</p></div>
+    <div class="table-wrap"><table><thead><tr><th>Car</th><th>Driver</th><th>Team</th><th class="right">Starts</th><th class="right">Wins</th><th class="right">Top 5</th><th class="right">Top 10</th><th class="right">Avg Finish</th><th class="right">Fantasy Pts</th></tr></thead><tbody>
+      ${rows.map(r=>`<tr><td>#${r.carNumber}</td><td>${r.name}</td><td>${r.team}</td><td class="right">${r.starts}</td><td class="right">${r.wins}</td><td class="right">${r.top5}</td><td class="right">${r.top10}</td><td class="right">${r.avgFinish ? r.avgFinish.toFixed(2) : '—'}</td><td class="right">${r.points}</td></tr>`).join('')}
+    </tbody></table></div>
+  </div>`;
+  document.body.innerHTML = shell('Driver Stats', 'Who is delivering fantasy value so far this season.', body);
+}
+function renderTV(data){
+  const board = standings(data);
+  const race = upcomingRace(data);
+  const rc = data.raceCenter || {};
+  const picks = currentRacePicks(data);
+  const tickerItems = data.liveTicker && data.liveTicker.length ? [...data.liveTicker, ...data.liveTicker] : ['No incidents logged yet.'];
+  document.body.className = 'tv-shell';
+  document.body.innerHTML = `
+    <main class="tv-wrap">
+      <div class="tv-head">
+        <div>
+          <div class="tv-title">RACE SHED<br>FANTASY</div>
+          <div class="tv-sub">${data.league.season} Championship Standings</div>
+        </div>
+        <div>
+          <div class="tv-topline">
+            <div class="tv-chip">${race?.track || rc.trackName || 'Current Race'}</div>
+            <div class="tv-chip">${rc.raceName || race?.name || ''}</div>
+            <div class="tv-chip">${fmtDate(rc.date || race?.date)} · ${rc.greenFlag || ''}</div>
+            <div class="tv-chip">$${weeklyWinnings(data, race?.id)} current pot</div>
+          </div>
+        </div>
+      </div>
+      <div class="tv-layout">
+        <div class="tv-board">
+          <table class="tv-table">
+            <thead><tr><th>Rank</th><th>Player</th><th>Tier</th><th class="right">Pts</th><th class="right">Avg</th></tr></thead>
+            <tbody>${board.filter(r=>r.active).map(r=>`<tr><td class="rank">${r.rank}</td><td>${r.name}</td><td>${r.tier}</td><td class="right">${r.total}</td><td class="right">${r.avg.toFixed(1)}</td></tr>`).join('')}</tbody>
+          </table>
+        </div>
+        <div class="tv-side">
+          <div class="tv-panel">
+            <h3>Race Center</h3>
+            <div class="tv-trackgrid">
+              <div class="track-map"><img src="${rc.trackMap || 'assets/track-las-vegas.svg'}" alt="Track map"></div>
+              <div class="tv-trackstats">
+                <div class="tv-stat"><strong>Track</strong>${rc.trackName || race?.track || '—'}</div>
+                <div class="tv-stat"><strong>Race</strong>${rc.raceName || race?.name || '—'}</div>
+                <div class="tv-stat"><strong>Laps / Distance</strong>${rc.laps || '—'} laps · ${rc.distanceMiles || '—'} mi</div>
+                <div class="tv-stat"><strong>Speed / Banking</strong>${rc.topSpeed || '—'} · ${rc.banking || '—'}</div>
+                <div class="tv-stat"><strong>Weather</strong>${rc.weatherSummary || '—'} · ${rc.weatherTempF || ''}</div>
+              </div>
+            </div>
+          </div>
+          <div class="tv-panel">
+            <h3>Current Picks · 10 Core Players</h3>
+            <div class="tv-picks">
+              ${picks.map(p=>`<div class="tv-pick"><h4>${p.player}</h4><div class="pick-nums">${
+                [0,1,2].map(i => p.cars[i] ? `<div class="pick-num">#${p.cars[i]}</div>` : `<div class="pick-num empty">—</div>`).join('')
+              }</div></div>`).join('')}
+            </div>
+          </div>
+          <div class="tv-panel">
+            <h3>Live Incident Ticker</h3>
+            <div class="ticker"><div class="ticker-track">
+              ${tickerItems.map(item => `<div class="ticker-item"><span class="ticker-dot"></span>${item}</div>`).join('')}
+            </div></div>
+          </div>
+        </div>
+      </div>
+    </main>`;
+}
+async function init(){
+  const data = await loadLeagueData();
+  document.title = 'RACE-SHED-FANTASY';
+  if(path === 'leaderboard.html') return renderLeaderboard(data);
+  if(path === 'schedule.html') return renderSchedule(data);
+  if(path === 'picks.html') return renderPicks(data);
+  if(path === 'results.html') return renderResults(data);
+  if(path === 'drivers.html') return renderDrivers(data);
+  if(path === 'tv.html') return renderTV(data);
+  return renderDashboard(data);
+}
+init().catch(err => {
+  document.body.innerHTML = `<main class="container"><div class="card"><h2>Could not load site</h2><p class="muted">${err.message}</p></div></main>`;
+});
